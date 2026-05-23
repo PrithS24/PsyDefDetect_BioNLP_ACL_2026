@@ -1,0 +1,259 @@
+import json
+import torch
+import torch.nn.functional as F
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.utils.class_weight import compute_class_weight
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, classification_report
+from transformers import (
+    AutoTokenizer, 
+    AutoModelForSequenceClassification, 
+    Trainer, 
+    TrainingArguments, 
+    DataCollatorWithPadding
+)
+from torch.utils.data import Dataset
+
+### 1. Configuration Constants
+MODEL_NAME = "microsoft/deberta-v3-base"
+RAW_DATA_PATH = "/kaggle/input/datasets/pritha001/psydefdetect/input_data/train.json"
+MAX_LEN = 512
+NUM_CLASSES = 9
+
+# --- CRITICAL DEPENDENCY GUARANTEE ---
+!pip install -q sentencepiece protobuf
+
+
+
+import json
+import torch
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, classification_report
+from transformers import (
+    AutoTokenizer, 
+    AutoModelForSequenceClassification, 
+    Trainer, 
+    TrainingArguments, 
+    DataCollatorWithPadding
+)
+from torch.utils.data import Dataset
+
+MODEL_NAME = "microsoft/deberta-v3-base"
+RAW_DATA_PATH = "/kaggle/input/datasets/pritha001/psydefdetect/input_data/train.json"
+MAX_LEN = 512
+NUM_CLASSES = 9
+
+class PSYDEFEncoderDataset(Dataset):
+    def __init__(self, data_list, tokenizer, max_length):
+        self.data = data_list
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.tokenizer.truncation_side = 'left'
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        
+        dialogue_turns = item.get("dialogue", [])
+        history_turns = dialogue_turns[:-1] if len(dialogue_turns) > 1 else []
+        
+        formatted_context = []
+        for turn in history_turns:
+            speaker = str(turn.get("speaker") or "unknown").capitalize()
+            text = str(turn.get("text") or "").strip()
+            formatted_context.append(f"{speaker}: {text}")
+            
+        context_string = " | ".join(formatted_context)
+        target_text = str(item.get("current_text") or "").strip()
+        
+        target_words = target_text.split()
+        if len(target_words) > 300:
+            target_words = target_words[:300]
+            target_text = " ".join(target_words)
+            
+        label = int(item.get("label", 0))
+
+        encoding = self.tokenizer(
+            text=context_string,
+            text_pair=target_text,
+            max_length=self.max_length,
+            padding=False,
+            truncation='only_first',  
+            return_tensors=None
+        )
+
+        encoding['labels'] = label
+        return encoding
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    
+    if isinstance(logits, tuple):
+        logits = logits[0]
+        
+    predictions = np.argmax(logits, axis=-1)
+    
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        labels, predictions, average='macro', zero_division=0
+    )
+    acc = accuracy_score(labels, predictions)
+    return {"accuracy": acc, "f1_macro": f1, "precision_macro": precision, "recall_macro": recall}
+
+def execute_end_to_end_pipeline():
+    print("Initiating Stabilized DeBERTa-v3 Architecture (Standard Cross-Entropy)...")
+    
+    with open(RAW_DATA_PATH, 'r', encoding='utf-8') as f:
+        raw_data = json.load(f)
+        
+    labels = [item.get("label", 0) for item in raw_data]
+    train_data, val_data = train_test_split(
+        raw_data, 
+        test_size=0.20, 
+        random_state=42, 
+        stratify=labels
+    )
+    print(f"Stratification Complete. Training: {len(train_data)} | Validation: {len(val_data)}")
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    train_dataset = PSYDEFEncoderDataset(train_data, tokenizer, MAX_LEN)
+    val_dataset = PSYDEFEncoderDataset(val_data, tokenizer, MAX_LEN)
+    
+    model = AutoModelForSequenceClassification.from_pretrained(
+        MODEL_NAME, 
+        num_labels=NUM_CLASSES,
+        ignore_mismatched_sizes=True,
+        torch_dtype=torch.float32
+    )
+
+    training_args = TrainingArguments(
+        output_dir="/kaggle/working/deberta_psydef",
+        learning_rate=2e-5,
+        per_device_train_batch_size=2,          
+        gradient_accumulation_steps=4,          
+        gradient_checkpointing=True,            
+        per_device_eval_batch_size=8,           
+        num_train_epochs=5,
+        weight_decay=0.01,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="f1_macro",
+        fp16=False,  
+        report_to="none"
+    )
+
+    data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
+
+    # Reverting to the native Trainer to restore gradient stability
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_dataset,
+        eval_dataset=val_dataset,
+        data_collator=data_collator,
+        compute_metrics=compute_metrics
+    )
+
+    print("Initiating Distributed Training Phase...")
+    trainer.train()
+
+    print("\nExecuting Inference on 20% Evaluation Split...")
+    predictions = trainer.predict(val_dataset)
+    
+    logits = predictions.predictions
+    if isinstance(logits, tuple):
+        logits = logits[0]
+        
+    preds = np.argmax(logits, axis=-1)
+    true_labels = predictions.label_ids
+    
+    print("\n" + "="*50)
+    print("DEBERTA-V3 MACRO-AVERAGED EVALUATION METRICS")
+    print("="*50)
+    print(classification_report(true_labels, preds, zero_division=0))
+
+execute_end_to_end_pipeline()
+
+import os
+import json
+import torch
+from tqdm import tqdm
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from transformers.trainer_utils import get_last_checkpoint
+
+def generate_test_predictions():
+    print("Initiating Deterministic Inference on Test Set...")
+    
+    test_file_path = "/kaggle/input/datasets/pritha001/psydefdetect/input_data/test.json"
+    output_submission_path = "/kaggle/working/prediction.json"
+    checkpoint_dir = "/kaggle/working/deberta_psydef"
+    
+    # Locate the saved weights from the training phase
+    model_path = get_last_checkpoint(checkpoint_dir)
+    if model_path is None:
+        model_path = checkpoint_dir 
+        
+    print(f"Loading architectural weights from: {model_path}")
+    
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForSequenceClassification.from_pretrained(model_path)
+    
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    model.eval()
+
+    with open(test_file_path, 'r', encoding='utf-8') as f:
+        test_data = json.load(f)
+
+    predictions = []
+    tokenizer.truncation_side = 'left'
+
+    print(f"Processing {len(test_data)} test samples...")
+    for item in tqdm(test_data, desc="Predicting DMRS Tiers"):
+        dialogue_turns = item.get("dialogue", [])
+        
+        # Enforce exact historical isolation logic used in training
+        history_turns = dialogue_turns[:-1] if len(dialogue_turns) > 1 else []
+        
+        formatted_context = []
+        for turn in history_turns:
+            speaker = str(turn.get("speaker", "unknown")).capitalize()
+            text = str(turn.get("text", "")).strip()
+            formatted_context.append(f"{speaker}: {text}")
+            
+        context_string = " | ".join(formatted_context)
+        target_text = str(item.get("current_text", "")).strip()
+        item_id = item.get("id")
+
+        # Encode with the exact sequence parameters
+        inputs = tokenizer(
+            text=context_string,
+            text_pair=target_text,
+            max_length=512,
+            padding=True,
+            truncation='only_first',
+            return_tensors='pt'
+        )
+        
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model(**inputs)
+            logits = outputs.logits
+            # Extract the class index with the highest mathematical probability
+            predicted_class = torch.argmax(logits, dim=-1).item()
+            
+        predictions.append({
+            "id": item_id,
+            "label": predicted_class
+        })
+
+    with open(output_submission_path, 'w', encoding='utf-8') as f:
+        json.dump(predictions, f, indent=4)
+        
+    print(f"\nInference Complete. Submission file saved to: {output_submission_path}")
+
+generate_test_predictions()
